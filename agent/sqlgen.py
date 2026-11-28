@@ -1,0 +1,152 @@
+"""Turn a rule-checked design into star-schema SQL. Naming comes from code, not the LLM."""
+
+from agent.rules import RuleSettings
+
+
+def _lit(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _v(expr: str) -> str:
+    return f"({expr})::VARCHAR"
+
+
+def _code(expr: str) -> str:
+    """Codes are trimmed and blank becomes NULL, identically in the fact and the dimensions."""
+    return f"NULLIF(TRIM(({expr})::VARCHAR), '')"
+
+
+def dimension_columns(d: dict) -> list[str]:
+    n = d["name"]
+    cols = [f"{n}_code", f"{n}_dscr"]
+    for a in d["attributes"]:
+        cols += [f"{n}_{a}_code", f"{n}_{a}_dscr"]
+    return cols
+
+
+def dimension_select(d: dict, s: RuleSettings) -> str:
+    n = d["name"]
+    unknown = [f"{_lit(s.unknown_code)} AS {n}_code", f"{_lit(s.unknown_dscr)} AS {n}_dscr"]
+    for a in d["attributes"]:
+        unknown += [f"{_lit(s.unknown_code)} AS {n}_{a}_code", f"{_lit(s.unknown_dscr)} AS {n}_{a}_dscr"]
+
+    sources = []
+    for src in d["sources"]:
+        cols = [f"{_code(src['code_expr'])} AS c", f"{_v(src['dscr_expr'])} AS d"]
+        for i, a in enumerate(d["attributes"]):
+            ae = src["attributes"][a]
+            cols += [f"{_code(ae['code_expr'])} AS ac{i}", f"{_v(ae['dscr_expr'])} AS ad{i}"]
+        sources.append(f"SELECT {', '.join(cols)} FROM {src['table']} s")
+
+    picked = [f"COALESCE(MAX(d), c) AS {n}_dscr"]
+    for i, a in enumerate(d["attributes"]):
+        picked += [
+            f"COALESCE(MAX(ac{i}), {_lit(s.unknown_code)}) AS {n}_{a}_code",
+            f"COALESCE(MAX(ad{i}), {_lit(s.unknown_dscr)}) AS {n}_{a}_dscr",
+        ]
+    union = "\n    UNION ALL\n    ".join(sources)
+    return (
+        f"SELECT {', '.join(unknown)}\n"
+        f"UNION ALL\n"
+        f"SELECT c AS {n}_code, {', '.join(picked)}\n"
+        f"FROM (\n    {union}\n)\n"
+        f"WHERE c IS NOT NULL AND c <> {_lit(s.unknown_code)}\n"
+        f"GROUP BY c"
+    )
+
+
+def activity_type_select(spec: dict, s: RuleSettings) -> str:
+    rows = [f"({_lit(s.unknown_code)}, {_lit(s.unknown_dscr)})"]
+    rows += [f"({_lit(t['activity_type_code'])}, {_lit(t['activity_type_dscr'])})" for t in _kept(spec)]
+    return (
+        "SELECT column1::VARCHAR AS activity_type_code, column2::VARCHAR AS activity_type_dscr\n"
+        f"FROM VALUES {', '.join(rows)}"
+    )
+
+
+def _kept(spec: dict) -> list[dict]:
+    parent = [t for t in spec["tables"] if t["role"] == "parent"]
+    return parent + [t for t in spec["tables"] if t["role"] == "child"]
+
+
+def fact_select(spec: dict, s: RuleSettings) -> str:
+    """One row per parent record plus one per child record (stacked, so no fan-out)."""
+    parent = next(t for t in spec["tables"] if t["role"] == "parent")
+    dims, measures = spec["dimensions"], spec["measures"]
+    inherited = [d for d in dims if any(src["table"] == parent["table"] for src in d["sources"])]
+
+    p_cols = [f"s.{parent['join_column']} AS __key"]
+    p_cols += [f"{_code(_src(d, parent['table'])['code_expr'])} AS {d['name']}_code" for d in inherited]
+
+    lines = []
+    for t in _kept(spec):
+        cols = [f"s.{t['join_column']} AS __key", f"{_lit(t['activity_type_code'])} AS activity_type_code"]
+        for d in dims:
+            src = _src(d, t["table"])
+            cols.append(f"{_code(src['code_expr']) if src else 'NULL::VARCHAR'} AS {d['name']}_code")
+        for m in measures:
+            expr = f"({m['expr']})" if m["table"] == t["table"] else "NULL"
+            cols.append(f"{expr}::NUMBER(38,4) AS {m['name']}")
+        lines.append(f"    SELECT {', '.join(cols)}\n    FROM {t['table']} s")
+
+    out = ["l.activity_type_code"]
+    for d in dims:
+        n = d["name"]
+        parts = [f"l.{n}_code"] + ([f"p.{n}_code"] if d in inherited else [])
+        out.append(f"COALESCE({', '.join(parts)}, {_lit(s.unknown_code)}) AS {n}_code")
+    out.append("1 AS activity_count")
+    out += [f"COALESCE(l.{m['name']}, 0) AS {m['name']}" for m in measures]
+
+    union = "\n    UNION ALL\n".join(lines)
+    select_list = ",\n       ".join(out)
+    return (
+        f"WITH p AS (\n    SELECT {', '.join(p_cols)}\n    FROM {parent['table']} s\n),\n"
+        f"l AS (\n{union}\n)\n"
+        f"SELECT {select_list}\n"
+        f"FROM l\nLEFT JOIN p ON p.__key = l.__key"
+    )
+
+
+def _src(d: dict, table: str):
+    return next((src for src in d["sources"] if src["table"] == table), None)
+
+
+def build_selects(spec: dict, s: RuleSettings) -> list[tuple[str, str]]:
+    """(table_name, SELECT) for every table in the star schema; dimensions first."""
+    out = [("activity_type", activity_type_select(spec, s))]
+    out += [(d["name"], dimension_select(d, s)) for d in spec["dimensions"]]
+    out.append((spec["fact_table"], fact_select(spec, s)))
+    return out
+
+
+def build_script(spec: dict, s: RuleSettings, target: str) -> str:
+    header = [
+        f"-- Star schema generated by the Data Modelling Agent",
+        f"-- Grain of {spec['fact_table']}: {spec.get('grain', '')}",
+        f"CREATE SCHEMA IF NOT EXISTS {target};",
+    ]
+    body = [f"\nCREATE OR REPLACE TABLE {target}.{name} AS\n{sel};" for name, sel in build_selects(spec, s)]
+    checks = "\n\n-- Validation (every count should be 0)\n" + validation_sql(spec, s, target) + ";"
+    return "\n".join(header) + "\n" + "\n".join(body) + checks + "\n"
+
+
+def validation_sql(spec: dict, s: RuleSettings, target: str) -> str:
+    fact = f"{target}.{spec['fact_table']}"
+    checks = []
+    for d in [{"name": "activity_type"}] + spec["dimensions"]:
+        n = d["name"]
+        checks.append(
+            f"SELECT 'orphan {n}_code' AS check_name, COUNT(*) AS failures FROM {fact} f "
+            f"LEFT JOIN {target}.{n} d ON d.{n}_code = f.{n}_code WHERE d.{n}_code IS NULL"
+        )
+        checks.append(
+            f"SELECT 'duplicate {n}_code', COUNT(*) FROM "
+            f"(SELECT {n}_code FROM {target}.{n} GROUP BY 1 HAVING COUNT(*) > 1)"
+        )
+    for t in _kept(spec):
+        checks.append(
+            f"SELECT 'rows lost from {t['table'].split('.')[-1]}', "
+            f"(SELECT COUNT(*) FROM {t['table']}) - (SELECT COUNT(*) FROM {fact} "
+            f"WHERE activity_type_code = {_lit(t['activity_type_code'])})"
+        )
+    return "\nUNION ALL ".join(checks)

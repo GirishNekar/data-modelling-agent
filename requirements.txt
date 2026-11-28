@@ -1,0 +1,5 @@
+streamlit==1.67.0
+langgraph==1.2.24
+snowflake-connector-python==4.8.1
+snowflake-snowpark-python==1.58.0
+pandas==3.1.1

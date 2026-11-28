@@ -1,0 +1,19 @@
+definition_version: 2
+entities:
+  data_modelling_agent:
+    type: streamlit
+    identifier:
+      name: DATA_MODELLING_AGENT
+      database: DATA_MODELLING_SANDBOX
+      schema: APPS
+    query_warehouse: COMPUTE_WH
+    runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11
+    compute_pool: SYSTEM_COMPUTE_POOL_CPU
+    main_file: streamlit_app.py
+    artifacts:
+      - streamlit_app.py
+      - agent/__init__.py
+      - agent/graph.py
+      - agent/profiler.py
+      - agent/rules.py
+      - agent/sqlgen.py

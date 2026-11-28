@@ -15,8 +15,13 @@ from agent.sqlgen import build_selects
 
 MAX_ATTEMPTS = 3
 
-SYSTEM_PROMPT = """You are a senior dimensional data modeller for pharma CRM (IQVIA OCE, Salesforce-style) data.
+SYSTEM_PROMPT = """You are a senior dimensional data modeller for CRM field-activity data.
 Design ONE star schema (one fact table, many dimension tables) from the source tables below.
+
+NEVER mention any company, vendor, client or product name (software, CRM platform, pharmaceutical
+company, etc.) in any text you write: summary, grain, reasons, descriptions, assumptions. Describe the
+data generically, e.g. "field sales activity" or "CRM call data". Table and column names are fine in
+expressions and "table" fields.
 
 USE CASE: {use_case}
 
@@ -136,7 +141,37 @@ def design_node(state: State) -> State:
         spec = _parse_json(raw)
     except ValueError as e:
         return {"spec": state.get("spec", {}), "errors": [f"Response was not valid JSON: {e}"], "attempts": attempt, "log": log}
-    return {"spec": spec, "errors": [], "attempts": attempt, "log": log}
+    return {"spec": _scrub_names(spec), "errors": [], "attempts": attempt, "log": log}
+
+
+# Company / vendor names that must never appear in generated prose. Only matched as whole words,
+# so identifiers such as MERZ_FIELD_OCE__CALL__C (needed by the SQL) are left untouched.
+_NAME_PATTERN = re.compile(
+    r"(?<![\w.])(?:IQVIA(?:\s+OCE)?|Veeva(?:\s+CRM)?|Salesforce(?:[-\s]style)?|Merz|OCE)(?!\w|\.\w)"
+    r"(?:'s)?\s*",
+    flags=re.IGNORECASE,
+)
+_PROSE_KEYS = {"summary", "grain", "reason", "description", "assumptions", "activity_type_dscr"}
+
+
+def _clean_text(text: str) -> str:
+    text = _NAME_PATTERN.sub("", text)
+    text = re.sub(r"\b(in|from|by|of)\s+([,.;)])", r"\2", text)  # "captured in ." -> "captured."
+    text = re.sub(r"\(\s*,?\s*\)", "", text)
+    text = re.sub(r"\s{2,}", " ", text).replace(" ,", ",").replace(" .", ".")
+    text = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text.strip())
+    return text
+
+
+def _scrub_names(value, key: str = ""):
+    """Remove company names from the human-readable fields of the LLM's design."""
+    if isinstance(value, dict):
+        return {k: _scrub_names(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_names(v, key) for v in value]
+    if isinstance(value, str) and key in _PROSE_KEYS:
+        return _clean_text(value)
+    return value
 
 
 def rules_node(state: State) -> State:
